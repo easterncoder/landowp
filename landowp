@@ -1,0 +1,248 @@
+#!/bin/bash
+# Copyright (C) 2026
+# Author: Mike Lopez <e@mikelopez.com>
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; version 2 of the License.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+
+set -euo pipefail
+
+VERSION='1.0.0'
+
+# Show help/usage text.
+show_help() {
+  cat <<'HELP'
+Bootstrap and manage a Lando WordPress dev environment in the
+current directory for plugin developers who want an easy
+setup for their plugins.
+
+---
+
+Usage:
+  landowp build [app-name]
+  - Without an app name, the current directory basename is
+    sanitized.
+
+  landowp purge
+  - "purge" destroys the Lando app (if present) and removes
+    .landowp.
+
+  landowp <lando-args>
+  - When .landowp/.lando.yml exists, commands are forwarded
+    to lando. Default command is `start`.
+
+---
+
+HELP
+}
+
+# Show disclaimer text.
+show_disclaimer() {
+  cat >&2 <<DISCLAIMER
+
+LandoWP ${VERSION}
+Mike Lopez <e@mikelopez.com>
+License: GPL-2.0
+
+Disclaimer: This tool is provided "as is" without warranty of any
+kind. Use at your own risk. Not intended for production hosting.
+
+DISCLAIMER
+}
+
+# Exit with an error when lando is missing.
+require_lando() {
+  if ! which lando >/dev/null 2>&1; then
+    echo 'Error: lando is required but was not found in PATH.' >&2
+    exit 1
+  fi
+}
+
+# Forward lando commands when a generated config exists.
+forward_if_exists() {
+  if [ -e .landowp/.lando.yml ]; then
+    require_lando
+    pushd .landowp >/dev/null
+    if [ ${#} -ge 1 ]; then
+      lando "$@"
+    else
+      lando start
+    fi
+    popd >/dev/null
+    exit 0
+  fi
+}
+
+# Sanitize app name to be Lando-friendly.
+sanitize_app_name() {
+  local raw_name="${1}"
+  printf '%s' "${raw_name}" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/-+/-/g; s/^-+//; s/-+$//'
+}
+
+# Write the Lando config for the given app name.
+write_lando_config() {
+  local app_name="${1}"
+  cat <<EOF_LANDO > .landowp/.lando.yml
+name: ${app_name}
+recipe: wordpress
+config:
+  php: 8.4
+  webroot: wp
+  database: mariadb:11.4
+  xdebug: develop,debug
+services:
+  database:
+    portforward: true
+  mailhog:
+    type: mailhog
+  phpmyadmin:
+    type: phpmyadmin
+    hosts:
+      - database
+  appserver:
+    overrides:
+      volumes:
+        - ../:/app/wp/wp-content/plugins/${app_name}:ro
+EOF_LANDO
+}
+
+# Write the wp-cli config for the given app name.
+write_wpcli_config() {
+  local app_name="${1}"
+  local app_title
+  app_title="$(printf '%s' "${app_name}" | tr '[:lower:]' '[:upper:]')"
+  cat <<EOF_WPCLI > .landowp/wp-cli.yml
+path: /app/wp
+url: https://${app_name}.lndo.site
+config create:
+  dbhost: database
+  dbname: wordpress
+  dbuser: wordpress
+  dbpass: wordpress
+core install:
+  title: ${app_title} WordPress Site
+  admin_user: admin
+  admin_password: password
+  admin_email: $(whoami)@${app_name}.lndo.site
+EOF_WPCLI
+}
+
+CMD="${1-}"
+CMD="$(printf '%s' "${CMD}" | tr '[:upper:]' '[:lower:]')"
+
+show_disclaimer
+
+case "${CMD}" in
+  help|-h|--help)
+    show_help
+    exit 0
+    ;;
+  version|--ver|--version)
+    echo "LandoWP ${VERSION}"
+    exit 0
+    ;;
+  purge)
+    require_lando
+    if [ -d .landowp ]; then
+      if [ -t 0 ]; then
+        read -r -p 'Purge .landowp and destroy the Lando app? [y/N] ' CONFIRM
+      else
+        CONFIRM='no'
+      fi
+      case "${CONFIRM}" in
+        [yY])
+          ;;
+        *)
+          exit 0
+          ;;
+      esac
+      if [ -f .landowp/.lando.yml ]; then
+        pushd .landowp >/dev/null
+        lando destroy --yes || true
+        popd >/dev/null
+      fi
+      rm -rf .landowp
+      exit 0
+    fi
+    exit 0
+    ;;
+  build)
+    require_lando
+
+    # Get app name.
+    if [ ${#} -ge 2 ] && [ -n "${2-}" ]; then
+      RAW_APP_NAME="${2}"
+      APP_NAME="$(sanitize_app_name "${RAW_APP_NAME}")"
+      if [ "${APP_NAME}" != "$(printf '%s' "${RAW_APP_NAME}")" ]; then
+        echo "Note: App name normalized to '${APP_NAME}'." >&2
+      fi
+    else
+      APP_NAME="$(sanitize_app_name "$(basename "$PWD")")"
+    fi
+
+    if [ -z "${APP_NAME}" ]; then
+      echo 'Error: Unable to infer app name from current directory.' >&2
+      exit 1
+    fi
+
+    # Generate lando config.
+    mkdir -p .landowp
+    if [ ! -f .landowp/.lando.yml ]; then
+      write_lando_config "${APP_NAME}"
+    else
+      echo 'Note: .lando.yml already exists; skipping config write.' >&2
+    fi
+
+    # Create wp-cli config.
+    if [ ! -f .landowp/wp-cli.yml ]; then
+      write_wpcli_config "${APP_NAME}"
+    else
+      echo 'Note: wp-cli.yml already exists; skipping config write.' >&2
+    fi
+
+    pushd .landowp >/dev/null
+
+    # Start lando.
+    lando start
+
+    # Install WordPress.
+    lando wp core download --force
+
+    # Setup WordPress Config.
+    if ! lando wp config path >/dev/null 2>&1; then
+      lando wp config create \
+        --extra-php <<'PHP'
+define( 'WP_DEBUG', true );
+define( 'WP_DEBUG_LOG', true );
+PHP
+    else
+      echo 'Note: wp-config.php already exists; skipping config create.' >&2
+    fi
+
+    if ! lando wp core is-installed >/dev/null 2>&1; then
+      if ! lando wp db check >/dev/null 2>&1; then
+        lando wp db create
+      fi
+      lando wp core install --skip-email
+    else
+      echo 'Note: WordPress already installed; skipping core install.' >&2
+    fi
+
+    popd >/dev/null
+    ;;
+  *)
+    forward_if_exists "$@"
+    show_help
+    exit 0
+    ;;
+esac
